@@ -1,3 +1,10 @@
+3.6.0.4
+========
+- @parsonsmatt
+    - [#444](https://github.com/bitemyapp/esqueleto/pull/444)
+        - Decode nested tuples and `(:&)` joins in a single pass, avoiding
+          quadratic allocation for wide, left-associated projections.
+
 3.6.0.3
 =======
 - @parsonsmatt
