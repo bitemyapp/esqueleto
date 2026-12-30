@@ -9,7 +9,8 @@ on:
       - synchronize
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # mysql-simple uses pcre-light, which needs libpcre3-dev from Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     services:
       # mysql-service Label used to access the service container
       mysql-service:
