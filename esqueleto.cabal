@@ -131,3 +131,14 @@ test-suite specs
       , unliftio
       , unordered-containers
     default-language: Haskell2010
+
+benchmark wide-row
+    type: exitcode-stdio-1.0
+    main-is: WideRow.hs
+    hs-source-dirs: bench
+    ghc-options: -Wall
+    build-depends:
+        base >=4.12 && <5
+      , esqueleto
+      , persistent
+    default-language: Haskell2010
