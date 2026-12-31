@@ -484,6 +484,21 @@ This will print 16 and also erase the `bar` table. The main take away of this ex
 never use any user or third party input inside an unsafe function without first parsing it or
 heavily sanitizing the input.
 
+### Wide row decoding benchmark
+
+Run `cabal bench wide-row` to reproduce allocation growth in
+`sqlSelectProcessRow` without a database. The [benchmark](bench/WideRow.hs)
+decodes the same pre-built rows with left-associated, balanced and
+right-associated `(:&)` projections. Each measurement includes a linear
+check that forces the decoded values and verifies their order.
+
+Compare the columns as the width doubles. The pair decoder uses `splitAt`
+to copy the prefix for its left child. With `n` scalar columns, a
+left-associated chain copies prefixes of lengths `n-1`, `n-2`, …, `1`.
+A right-associated chain copies one column at each split. This gives
+quadratic versus linear allocation growth. The final case groups 102
+columns into 26 projections of varying widths.
+
 ### Tests
 
 To run the tests, do `stack test`. This tests all the backends, so you'll need
