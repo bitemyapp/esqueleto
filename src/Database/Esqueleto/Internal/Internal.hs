@@ -3735,6 +3735,21 @@ instance PersistEntity a => SqlSelect (SqlExpr (Entity a)) (Entity a) where
       where
         ed = entityDef $ getEntityVal (Proxy :: Proxy (SqlExpr (Entity a)))
 
+    -- The entity parser needs a bounded list. Match the recursive pair
+    -- strictly to build its spine once, keeping the field values lazy.
+    sqlSelectProcessRowPrefix = StateT $ \row ->
+        case splitColumns width row of
+            (cols, rest) -> do
+                entity <- sqlSelectProcessRow cols
+                pure (entity, rest)
+      where
+        width = sqlSelectColCount (Proxy @(SqlExpr (Entity a)))
+        splitColumns 0 xs = ([], xs)
+        splitColumns _ [] = ([], [])
+        splitColumns n (x : xs) =
+            case splitColumns (n - 1) xs of
+                (cols, rest) -> (x : cols, rest)
+
 getEntityVal :: Proxy (SqlExpr (Entity a)) -> Proxy a
 getEntityVal = const Proxy
 
@@ -3748,6 +3763,19 @@ instance PersistEntity a => SqlSelect (SqlExpr (Maybe (Entity a))) (Maybe (Entit
     sqlSelectProcessRow cols
         | all (== PersistNull) cols = return Nothing
         | otherwise                 = Just <$> sqlSelectProcessRow cols
+
+    -- A missing side of a left join needs no temporary column list.
+    -- Only inspect this entity's columns, even if the next one is NULL.
+    sqlSelectProcessRowPrefix = StateT $ \row ->
+        case skipNulls width row of
+            Just rest -> pure (Nothing, rest)
+            Nothing -> runStateT (Just <$> sqlSelectProcessRowPrefix) row
+      where
+        width = sqlSelectColCount (Proxy @(SqlExpr (Entity a)))
+        skipNulls 0 xs = Just xs
+        skipNulls _ [] = Just []
+        skipNulls n (PersistNull : xs) = skipNulls (n - 1) xs
+        skipNulls _ _ = Nothing
 
 
 -- | You may return any single value (i.e. a single column) from

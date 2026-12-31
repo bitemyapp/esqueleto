@@ -36,6 +36,24 @@ testProcessRow = describe "sqlSelectProcessRow" $ do
         sqlSelectProcessRow [PersistInt64 1] `shouldBe`
             Right (Value (PersistInt64 1) :& empty :& empty)
 
+    it "bounds missing and present entities between adjacent null columns" $ do
+        let person = Person "Ada" Nothing Nothing 7
+            key = toSqlKey 42 :: Key Person
+            present = [toPersistValue key, toPersistValue ("Ada" :: String),
+                       PersistNull, PersistNull, PersistInt64 7]
+            missing = replicate 5 PersistNull
+            nullValue = Value PersistNull
+        sqlSelectProcessRow (missing ++ [PersistNull] ++ present ++ [PersistNull])
+            `shouldBe` Right (Nothing :: Maybe (Entity Person), nullValue,
+                              Just (Entity key person), nullValue)
+
+    it "rejects a partially null entity without borrowing the next column" $ do
+        let row = [PersistInt64 1, PersistNull, PersistNull, PersistNull,
+                   PersistInt64 7, PersistInt64 8]
+            result = sqlSelectProcessRow row
+                :: Either Text (Maybe (Entity Person), Value Int)
+        result `shouldSatisfy` isLeft
+
     it "stops at the first decoding error" $ do
         let row = [PersistNull, error "decoded after failure", PersistInt64 1]
             result = sqlSelectProcessRow row
