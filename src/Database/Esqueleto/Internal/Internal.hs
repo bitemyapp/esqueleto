@@ -1093,8 +1093,11 @@ subList_select query = ERaw noMeta $ \_ info -> first parens $ toRawSql SELECT i
 
 -- | Lift a list of constant value from Haskell-land to the query.
 valList :: PersistField typ => [typ] -> SqlExpr (ValueList typ)
-valList []   = ERaw noMeta $ \_ _ -> ("()", [])
-valList vals = ERaw noMeta $ \p -> const (parensM p (uncommas ("?" <$ vals)), map toPersistValue vals )
+valList [] = ERaw noMeta $ \_ _ -> ("()", [])
+valList vals@(_ : rest) = ERaw noMeta $ \p ->
+    -- Each marker is nonempty, so skip the per-builder check in uncommas.
+    let placeholders = "?" <> TLB.fromText (T.replicate (length rest) ", ?")
+    in const (parensM p placeholders, map toPersistValue vals)
 
 -- | Same as 'just' but for 'ValueList'.  Most of the time you
 -- won't need it, though, because you can use 'just' from

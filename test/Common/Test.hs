@@ -1398,6 +1398,24 @@ testSqlReadT =
 
 testListOfValues :: SpecDb
 testListOfValues = describe "lists of values" $ do
+    itDb "renders one placeholder per value in order, including duplicates" $ do
+        forM_ [[7], [3, 1, 3], [1..10000 :: Int]] $ \xs -> do
+            (sql, params) <- renderQuerySelect $ do
+                where_ (val 8 `in_` valList xs)
+                pure (val (9 :: Int))
+            let markers = Text.intercalate ", " ("?" <$ xs)
+            asserting $ do
+                sql `shouldBe` "SELECT ?\nWHERE ? IN (" <> markers <> ")\n"
+                params `shouldBe` map toPersistValue (9 : 8 : xs)
+
+    itDb "keeps the empty NOT IN shortcut free of parameters" $ do
+        (sql, params) <- renderQuerySelect $ do
+            where_ (val (8 :: Int) `notIn` valList [])
+            pure (val (9 :: Int))
+        asserting $ do
+            sql `shouldBe` "SELECT ?\nWHERE TRUE\n"
+            params `shouldBe` [toPersistValue (9 :: Int)]
+
     itDb "IN works for valList" $ do
         p1k <- insert p1
         p2k <- insert p2
