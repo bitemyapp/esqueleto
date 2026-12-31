@@ -1,3 +1,10 @@
+Unreleased
+==========
+- @parsonsmatt
+    - [#445](https://github.com/bitemyapp/esqueleto/pull/445)
+        - Render large `valList` expressions with fewer temporary allocations
+          while keeping parameter order and duplicates.
+
 3.6.0.4
 ========
 - @parsonsmatt
