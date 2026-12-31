@@ -5,8 +5,12 @@
 module Common.Test.Select where
 
 import Common.Test.Import
+import Control.Monad.Trans.State.Strict (runStateT)
 import Data.Either (isLeft)
+import Data.Int (Int64)
+import Data.Proxy (Proxy(..))
 import Database.Esqueleto.Internal.Internal (SqlSelect(..))
+import System.Mem (getAllocationCounter)
 
 -- An existing instance that only implements whole-row decoding.
 newtype TwoColumns = TwoColumns [PersistValue]
@@ -16,6 +20,18 @@ instance SqlSelect TwoColumns TwoColumns where
     sqlSelectCols _ _ = mempty
     sqlSelectColCount _ = 2
     sqlSelectProcessRow = Right . TwoColumns
+
+type PersonPrefix = Either Text (Maybe (Entity Person), [PersistValue])
+
+-- Keep the input and the decoder opaque so both calls do the same work.
+{-# NOINLINE prefixAllocation #-}
+prefixAllocation :: ([PersistValue] -> PersonPrefix) -> [PersistValue] -> IO Int64
+prefixAllocation decode row = do
+    countBefore <- getAllocationCounter
+    result <- evaluate (decode row)
+    countAfter <- getAllocationCounter
+    result `shouldBe` Right (Nothing, [PersistInt64 7])
+    pure (countBefore - countAfter)
 
 testProcessRow :: Spec
 testProcessRow = describe "sqlSelectProcessRow" $ do
@@ -46,6 +62,20 @@ testProcessRow = describe "sqlSelectProcessRow" $ do
         sqlSelectProcessRow (missing ++ [PersistNull] ++ present ++ [PersistNull])
             `shouldBe` Right (Nothing :: Maybe (Entity Person), nullValue,
                               Just (Entity key person), nullValue)
+
+    it "allocates less for a missing entity than copying its columns" $ do
+        let width = sqlSelectColCount (Proxy @(SqlExpr (Maybe (Entity Person))))
+            row = replicate width PersistNull ++ [PersistInt64 7]
+            copy xs = case splitAt width xs of
+                (cols, rest) -> do
+                    person <- sqlSelectProcessRow cols
+                    pure (person, rest)
+            decode = runStateT sqlSelectProcessRowPrefix
+        _ <- prefixAllocation copy row
+        _ <- prefixAllocation decode row
+        copied <- prefixAllocation copy row
+        actual <- prefixAllocation decode row
+        actual `shouldSatisfy` (< copied)
 
     it "rejects a partially null entity without borrowing the next column" $ do
         let row = [PersistInt64 1, PersistNull, PersistNull, PersistNull,
