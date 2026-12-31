@@ -18,11 +18,13 @@
 {-# LANGUAGE UndecidableInstances #-}
 
 -- Tests for `Database.Esqueleto.Record`.
-module Common.Record (testDeriveEsqueletoRecord) where
+module Common.Record (testDeriveEsqueletoRecord, testRecordDecoding) where
 
 import Common.Test.Import hiding (from, on)
+import Control.Monad.Trans.State.Strict (runStateT)
 import Data.List (sortOn)
 import Database.Esqueleto.Experimental
+import Database.Esqueleto.Internal.Internal (SqlSelect(..))
 import Database.Esqueleto.Record
        ( DeriveEsqueletoRecordSettings(..)
        , defaultDeriveEsqueletoRecordSettings
@@ -30,6 +32,29 @@ import Database.Esqueleto.Record
        , deriveEsqueletoRecordWith
        )
 import GHC.Records
+
+data FullName = FullName { firstName :: Text, lastName :: Text }
+  deriving (Show, Eq)
+
+$(deriveEsqueletoRecord ''FullName)
+
+testRecordDecoding :: Spec
+testRecordDecoding = describe "generated record decoders" $ do
+    it "keeps same-typed fields in order across record boundaries" $ do
+        let row = map PersistText ["Ada", "Lovelace", "Grace", "Hopper", "tail"]
+        sqlSelectProcessRow row `shouldBe`
+            Right (FullName "Ada" "Lovelace" :& Just (FullName "Grace" "Hopper") :& Value ("tail" :: Text))
+
+    it "leaves the suffix untouched after an absent record" $ do
+        let suffix = [PersistText "next", PersistNull]
+        runStateT (sqlSelectProcessRowPrefix @SqlMaybeFullName)
+            (PersistNull : PersistNull : suffix) `shouldBe` Right (Nothing, suffix)
+
+    it "reports the record name when a scalar column is missing" $ do
+        sqlSelectProcessRow @SqlFullName [PersistText "Ada"] `shouldBe`
+            Left "Failed to parse FullName: Insufficient columns when trying to parse a column"
+        sqlSelectProcessRow @SqlMaybeFullName [PersistNull] `shouldBe`
+            Left "Failed to parse SqlMaybeFullName: Insufficient columns when trying to parse a column"
 
 data MyRecord =
     MyRecord
@@ -163,6 +188,18 @@ testDeriveEsqueletoRecord = describe "deriveEsqueletoRecord" $ do
           addr <- insert $ Address { addressAddress = "30-50 Feral Hogs Rd" }
           _ <- insert $ User { userAddress = Just addr, userName = "Some Guy" }
           pure ()
+
+    itDb "keeps a nullable entity inside a record separate from the next column" $ do
+        setup
+        records <- select $ do
+          record <- myRecordQuery
+          pure $ record :& val ("tail" :: Text)
+        let summary (MyRecord {myName, myAddress} :& Value suffix) =
+              (myName, fmap (getField @"addressAddress" . entityVal) myAddress, suffix)
+        liftIO $ sortOn (\(name, _, _) -> name) (map summary records) `shouldBe`
+          [ ("Rebecca", Nothing, "tail")
+          , ("Some Guy", Just "30-50 Feral Hogs Rd", "tail")
+          ]
 
     itDb "can select records" $ do
         setup

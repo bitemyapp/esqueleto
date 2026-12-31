@@ -19,7 +19,7 @@ module Database.Esqueleto.Record
   , takeMaybeColumns
   ) where
 
-import Control.Monad.Trans.State.Strict (StateT(..), evalStateT)
+import Control.Monad.Trans.State.Strict (StateT(..), evalStateT, mapStateT)
 import Data.Proxy (Proxy(..))
 import Database.Esqueleto.Experimental
        (Entity, PersistValue, SqlExpr, Value(..), (:&)(..))
@@ -27,6 +27,7 @@ import Database.Esqueleto.Experimental.ToAlias (ToAlias(..))
 import Database.Esqueleto.Experimental.ToMaybe (ToMaybe(..))
 import Database.Esqueleto.Experimental.ToAliasReference (ToAliasReference(..))
 import Database.Esqueleto.Internal.Internal (SqlSelect(..))
+import Database.Persist (PersistField(fromPersistValue))
 import Language.Haskell.TH
 import Language.Haskell.TH.Syntax
 import Data.Bifunctor (first)
@@ -84,13 +85,13 @@ import Data.Maybe (mapMaybe, fromMaybe, listToMaybe, isJust)
 --                :& ('SqlExpr' ('Entity' User))
 --                :& ('SqlExpr' ('Maybe' ('Entity' Address)))))
 --
---   'sqlSelectProcessRow' columns =
---     'first' (('fromString' "Failed to parse MyRecord: ") <>)
---           ('evalStateT' process columns)
+--   'sqlSelectProcessRow' = 'evalStateT' 'sqlSelectProcessRowPrefix'
+--   'sqlSelectProcessRowPrefix' =
+--     'mapStateT' ('first' (('fromString' "Failed to parse MyRecord: ") <>)) process
 --     where
 --       process = do
---         'Value' myName <- 'takeColumns' \@('SqlExpr' ('Value' Text))
---         'Value' myAge  <- 'takeColumns' \@('SqlExpr' ('Value' ('Maybe' Int)))
+--         'Value' myName <- takeValueColumn \@Text
+--         'Value' myAge  <- takeValueColumn \@('Maybe' Int)
 --         myUser       <- 'takeColumns' \@('SqlExpr' ('Entity' User))
 --         myAddress    <- 'takeColumns' \@('SqlExpr' ('Maybe' ('Entity' Address)))
 --         'pure' MyRecord { myName = myName
@@ -376,12 +377,13 @@ makeSqlSelectInstance :: RecordInfo -> Q Dec
 makeSqlSelectInstance info@RecordInfo {..} = do
   sqlSelectColsDec' <- sqlSelectColsDec info
   sqlSelectColCountDec' <- sqlSelectColCountDec info
-  sqlSelectProcessRowDec' <- sqlSelectProcessRowDec info
+  decoders <- sqlSelectProcessRowDecs info
   let overlap = Nothing
       instanceConstraints = []
   instanceType <- [t| SqlSelect $(conT sqlName) $(conT name) |]
 
-  pure $ InstanceD overlap instanceConstraints instanceType (sqlSelectColsDec' ++ sqlSelectColCountDec' ++ [ sqlSelectProcessRowDec'])
+  pure $ InstanceD overlap instanceConstraints instanceType
+    (sqlSelectColsDec' ++ sqlSelectColCountDec' ++ decoders)
 
 -- | Generates the `sqlSelectCols` declaration for an `SqlSelect` instance.
 sqlSelectColsDec :: RecordInfo -> Q [Dec]
@@ -427,15 +429,45 @@ sqlSelectColCountDec RecordInfo {..} = do
 
   [d| $(varP 'sqlSelectColCount) = \ _ -> sqlSelectColCount (Proxy @($(pure joinedTypes))) |]
 
--- | Generates the `sqlSelectProcessRow` declaration for an `SqlSelect`
--- instance.
-sqlSelectProcessRowDec :: RecordInfo -> Q Dec
-sqlSelectProcessRowDec RecordInfo {..} = do
+-- Only the built-in scalar projection can skip the field slice. Entities
+-- and custom projections still receive exactly their declared columns.
+fieldParser :: Type -> Exp
+fieldParser (AppT (ConT expr) (AppT (ConT val) t))
+  | expr == ''SqlExpr, val == ''Value = AppTypeE (VarE 'takeValueColumn) t
+fieldParser t = AppTypeE (VarE 'takeColumns) t
+
+takeValueColumn :: forall a. PersistField a => StateT [PersistValue] (Either Text) (Value a)
+takeValueColumn = StateT $ \case
+  [] -> Left "Insufficient columns when trying to parse a column"
+  pv : rest -> do
+    x <- readScalar pv
+    pure (Value x, rest)
+{-# INLINE takeValueColumn #-}
+
+-- Inline the list match, but keep the PersistField conversion out of line.
+-- Inlining it at every field can greatly increase code size for wide records.
+readScalar :: PersistField a => PersistValue -> Either Text a
+readScalar = fromPersistValue
+{-# NOINLINE readScalar #-}
+
+-- Run the same parser for a standalone record and a record in a join.
+-- Only the standalone decoder discards the remainder of the row.
+recordDecoders :: Name -> [Stmt] -> Exp -> Q [Dec]
+recordDecoders recordName statements result = do
+  let message = "Failed to parse " ++ nameBase recordName ++ ": "
+      process = doE (map pure statements ++ [noBindS [| pure $(pure result) |]])
+  [d| $(varP 'sqlSelectProcessRow) = evalStateT sqlSelectProcessRowPrefix
+      $(varP 'sqlSelectProcessRowPrefix) =
+        mapStateT (first (fromString $(lift message) <>)) $(process)
+    |]
+
+sqlSelectProcessRowDecs :: RecordInfo -> Q [Dec]
+sqlSelectProcessRowDecs RecordInfo {..} = do
   -- Binding statements and field expressions (used in record construction) to
   -- fill out the body of the main generated `do` expression.
   --
   -- Each statement is like:
-  --     Value fooName' <- takeColumns @(SqlExpr (Value Text))
+  --     Value fooName' <- takeValueColumn @Text
   -- A corresponding field expression would be:
   --     fooName = fooName'
   --
@@ -447,43 +479,11 @@ sqlSelectProcessRowDec RecordInfo {..} = do
       pure
         ( BindS
             pattern
-            (AppTypeE (VarE 'takeColumns) sqlType')
+            (fieldParser sqlType')
         , (mkName $ nameBase fieldName', VarE valueName)
         ))
 
-  colsName <- newName "columns"
-  processName <- newName "process"
-
-  -- Roughly:
-  -- sqlSelectProcessRow $colsName =
-  --   first ((fromString "Failed to parse $name: ") <>)
-  --         (evalStateT $processName $colsName)
-  --   where $processName = do $statements
-  --                           pure $name {$fieldExps}
-  bodyExp <- [e|
-    first (fromString ("Failed to parse " ++ $(lift $ nameBase name) ++ ": ") <>)
-          (evalStateT $(varE processName) $(varE colsName))
-    |]
-
-  pure $
-    FunD
-      'sqlSelectProcessRow
-      [ Clause
-          [VarP colsName]
-          (NormalB bodyExp)
-          -- `where` clause
-          [ ValD
-              (VarP processName)
-              ( NormalB $
-                  DoE
-#if MIN_VERSION_template_haskell(2,17,0)
-                    Nothing
-#endif
-                    (statements ++ [NoBindS $ AppE (VarE 'pure) (RecConE constructorName fieldExps)])
-              )
-              []
-          ]
-      ]
+  recordDecoders name statements (RecConE constructorName fieldExps)
 
 -- | Get the left-hand side pattern of a statement in a @do@ block for binding
 -- to the result of `sqlSelectProcessRow`.
@@ -767,11 +767,12 @@ makeSqlMaybeRecordSelectInstance :: RecordInfo -> Q Dec
 makeSqlMaybeRecordSelectInstance info@RecordInfo {..} = do
   sqlSelectColsDec' <- sqlMaybeSelectColsDec info
   sqlSelectColCountDec' <- sqlMaybeSelectColCountDec info
-  sqlSelectProcessRowDec' <- sqlMaybeSelectProcessRowDec info
+  decoders <- sqlMaybeSelectProcessRowDecs info
   let overlap = Nothing
       instanceConstraints = []
   instanceType <- [t| SqlSelect $(conT sqlMaybeName) (Maybe $(conT name)) |]
-  pure $ InstanceD overlap instanceConstraints instanceType (sqlSelectColsDec' ++ sqlSelectColCountDec' ++ [sqlSelectProcessRowDec'])
+  pure $ InstanceD overlap instanceConstraints instanceType
+    (sqlSelectColsDec' ++ sqlSelectColCountDec' ++ decoders)
 
 -- | Generates the `sqlSelectCols` declaration for an `SqlSelect` instance.
 sqlMaybeSelectColsDec :: RecordInfo -> Q [Dec]
@@ -804,11 +805,8 @@ sqlMaybeSelectColsDec RecordInfo {..} = do
         sqlSelectCols $(varE identInfo) $(pure joinedFields)
     |]
 
--- | Generates the `sqlSelectProcessRow` declaration for an `SqlSelect`
--- instance for a SqlMaybe.
-sqlMaybeSelectProcessRowDec :: RecordInfo -> Q Dec
-sqlMaybeSelectProcessRowDec RecordInfo {..} = do
-  -- See sqlSelectProcessRowDec, which is similar but does not have special handling for Maybe
+sqlMaybeSelectProcessRowDecs :: RecordInfo -> Q [Dec]
+sqlMaybeSelectProcessRowDecs RecordInfo {..} = do
   (statements, fieldExps) <-
     unzip <$> forM (zip fields sqlMaybeFields) (\((fieldName', fieldType), (_, sqlType')) -> do
       valueName <- newName (nameBase fieldName')
@@ -816,52 +814,19 @@ sqlMaybeSelectProcessRowDec RecordInfo {..} = do
       pure
         ( BindS
             pattern
-            (AppTypeE (VarE 'takeColumns) sqlType')
+            (fieldParser sqlType')
         , (valueName, wrapJust fieldType $ VarE valueName)
         ))
 
-  colsName <- newName "columns"
-  processName <- newName "process"
-
-  bodyExp <- [e|
-    first (fromString ("Failed to parse " ++ $(lift $ nameBase sqlMaybeName) ++ ": ") <>)
-          (evalStateT $(varE processName) $(varE colsName))
-    |]
-
-  pure $
-    FunD
-      'sqlSelectProcessRow
-      [ Clause
-          [VarP colsName]
-          (NormalB bodyExp)
-          -- `where`
-          [ ValD
-              (VarP processName)
-              (NormalB $
-                  DoE
-#if MIN_VERSION_template_haskell(2,17,0)
-                    Nothing
-#endif
-                    (statements ++ [
-                      NoBindS $ AppE (VarE 'pure) (
-                        CondE
-                          (AppE
-                            (VarE 'or)
-                            (ListE $ fmap (\(n, _) -> AppE (VarE 'isJust) (VarE n)) fieldExps))
-                          (case snd <$> fieldExps of
-                              [] -> ConE constructorName
-                              x:xs ->  foldl'
-                                (\a b -> InfixE (Just a) (VarE '(<*>)) (Just b))
-                                (InfixE (Just $ ConE constructorName) (VarE '(<$>)) (Just x))
-                                xs)
-                          (ConE 'Nothing)
-                        )
-                      ]
-                    )
-              )
-              []
-          ]
-      ]
+  let present = AppE (VarE 'or) $
+        ListE (map (AppE (VarE 'isJust) . VarE . fst) fieldExps)
+      record = case map snd fieldExps of
+        [] -> ConE constructorName
+        x : xs -> foldl'
+          (\a b -> InfixE (Just a) (VarE '(<*>)) (Just b))
+          (InfixE (Just $ ConE constructorName) (VarE '(<$>)) (Just x))
+          xs
+  recordDecoders sqlMaybeName statements (CondE present record (ConE 'Nothing))
   where
     wrapJust x = case x of
       ((ConT ((==) ''Maybe -> True)) `AppT` _inner) -> AppE (ConE 'Just)

@@ -57,6 +57,7 @@ import Data.Semigroup
 #endif
 import qualified Control.Monad.Trans.Reader as R
 import qualified Control.Monad.Trans.State as S
+import Control.Monad.Trans.State.Strict (StateT(..))
 import qualified Control.Monad.Trans.Writer as W
 import qualified Data.ByteString as B
 import Data.Bifunctor (Bifunctor, bimap)
@@ -3635,6 +3636,21 @@ class SqlSelect a r | a -> r, r -> a where
     -- | Transform a row of the result into the data type.
     sqlSelectProcessRow :: [PersistValue] -> Either T.Text r
 
+    -- | Decode the first 'sqlSelectColCount' columns and leave the rest
+    -- for the next projection. The default passes just those columns to
+    -- 'sqlSelectProcessRow'. Tuples and joins compose their field decoders
+    -- to avoid copying a growing prefix at each level of a left-nested join.
+    --
+    -- @since 3.6.0.4
+    sqlSelectProcessRowPrefix :: StateT [PersistValue] (Either T.Text) r
+    sqlSelectProcessRowPrefix =
+        let width = sqlSelectColCount (Proxy @a)
+        in StateT $ \row ->
+            case splitAt width row of
+                (cols, rest) -> do
+                    value <- sqlSelectProcessRow cols
+                    pure (value, rest)
+
     -- | Create @INSERT INTO@ clause instead.
     sqlInsertInto :: IdentInfo -> a -> (TLB.Builder, [PersistValue])
     sqlInsertInto = throw (UnexpectedCaseErr UnsupportedSqlInsertIntoType)
@@ -3741,6 +3757,15 @@ instance PersistField a => SqlSelect (SqlExpr (Value a)) (Value a) where
     sqlSelectColCount = const 1
     sqlSelectProcessRow [pv] = Value <$> fromPersistValue pv
     sqlSelectProcessRow pvs  = Value <$> fromPersistValue (PersistList pvs)
+    -- Avoid building a singleton list for every scalar in a projection.
+    sqlSelectProcessRowPrefix = StateT $ \row ->
+        case row of
+            pv : rest -> do
+                x <- fromPersistValue pv
+                pure (Value x, rest)
+            [] -> do
+                x <- sqlSelectProcessRow []
+                pure (x, [])
 
 -- | Materialize a @SqlExpr (Value a)@.
 materializeExpr :: IdentInfo -> SqlExpr (Value a) -> (TLB.Builder, [PersistValue])
@@ -3763,20 +3788,13 @@ instance (SqlSelect a ra, SqlSelect b rb) => SqlSelect (a, b) (ra, rb) where
       where
         fromTuple :: Proxy (a,b) -> (Proxy a, Proxy b)
         fromTuple = const (Proxy, Proxy)
-    sqlSelectProcessRow =
-      let x = getType processRow
-          getType :: SqlSelect a r => (z -> Either y (r,x)) -> Proxy a
-          getType = const Proxy
-
-          colCountFst = sqlSelectColCount x
-
-          processRow row =
-              let (rowFst, rowSnd) = splitAt colCountFst row
-              in (,) <$> sqlSelectProcessRow rowFst
-                     <*> sqlSelectProcessRow rowSnd
-
-      in colCountFst `seq` processRow
-         -- Avoids recalculating 'colCountFst'.
+    -- The last projection gets the entire remainder. A composite key, for
+    -- example, can span several columns even as a single 'Value'.
+    sqlSelectProcessRow row = do
+        (x, rest) <- runStateT sqlSelectProcessRowPrefix row
+        (,) x <$> sqlSelectProcessRow rest
+    sqlSelectProcessRowPrefix =
+        (,) <$> sqlSelectProcessRowPrefix <*> sqlSelectProcessRowPrefix
 
 instance ( SqlSelect a ra
          , SqlSelect b rb
@@ -3790,6 +3808,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from3P
   sqlSelectProcessRow = fmap to3 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to3 sqlSelectProcessRowPrefix
 
 from3P :: Proxy (a,b,c) -> Proxy ((a,b),c)
 from3P = const Proxy
@@ -3814,6 +3833,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from4P
   sqlSelectProcessRow = fmap to4 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to4 sqlSelectProcessRowPrefix
 
 from4P :: Proxy (a,b,c,d) -> Proxy ((a,b),(c,d))
 from4P = const Proxy
@@ -3840,6 +3860,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from5P
   sqlSelectProcessRow = fmap to5 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to5 sqlSelectProcessRowPrefix
 
 from5P :: Proxy (a,b,c,d,e) -> Proxy ((a,b),(c,d),e)
 from5P = const Proxy
@@ -3868,6 +3889,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from6P
   sqlSelectProcessRow = fmap to6 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to6 sqlSelectProcessRowPrefix
 
 from6P :: Proxy (a,b,c,d,e,f) -> Proxy ((a,b),(c,d),(e,f))
 from6P = const Proxy
@@ -3898,6 +3920,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from7P
   sqlSelectProcessRow = fmap to7 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to7 sqlSelectProcessRowPrefix
 
 from7P :: Proxy (a,b,c,d,e,f,g) -> Proxy ((a,b),(c,d),(e,f),g)
 from7P = const Proxy
@@ -3930,6 +3953,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from8P
   sqlSelectProcessRow = fmap to8 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to8 sqlSelectProcessRowPrefix
 
 from8P :: Proxy (a,b,c,d,e,f,g,h) -> Proxy ((a,b),(c,d),(e,f),(g,h))
 from8P = const Proxy
@@ -3964,6 +3988,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from9P
   sqlSelectProcessRow = fmap to9 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to9 sqlSelectProcessRowPrefix
 
 from9P :: Proxy (a,b,c,d,e,f,g,h,i) -> Proxy ((a,b),(c,d),(e,f),(g,h),i)
 from9P = const Proxy
@@ -4000,6 +4025,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from10P
   sqlSelectProcessRow = fmap to10 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to10 sqlSelectProcessRowPrefix
 
 from10P :: Proxy (a,b,c,d,e,f,g,h,i,j) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j))
 from10P = const Proxy
@@ -4038,6 +4064,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from11P
   sqlSelectProcessRow = fmap to11 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to11 sqlSelectProcessRowPrefix
 
 from11P :: Proxy (a,b,c,d,e,f,g,h,i,j,k) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),k)
 from11P = const Proxy
@@ -4078,6 +4105,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from12P
   sqlSelectProcessRow = fmap to12 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to12 sqlSelectProcessRowPrefix
 
 from12P :: Proxy (a,b,c,d,e,f,g,h,i,j,k,l) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),(k,l))
 from12P = const Proxy
@@ -4120,6 +4148,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from13P
   sqlSelectProcessRow = fmap to13 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to13 sqlSelectProcessRowPrefix
 
 from13P :: Proxy (a,b,c,d,e,f,g,h,i,j,k,l,m) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),(k,l),m)
 from13P = const Proxy
@@ -4164,6 +4193,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from14P
   sqlSelectProcessRow = fmap to14 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to14 sqlSelectProcessRowPrefix
 
 from14P :: Proxy (a,b,c,d,e,f,g,h,i,j,k,l,m,n) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),(k,l),(m,n))
 from14P = const Proxy
@@ -4210,6 +4240,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from15P
   sqlSelectProcessRow = fmap to15 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to15 sqlSelectProcessRowPrefix
 
 from15P :: Proxy (a,b,c,d,e,f,g,h,i,j,k,l,m,n, o) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),(k,l),(m,n),o)
 from15P = const Proxy
@@ -4258,6 +4289,7 @@ instance ( SqlSelect a ra
       ]
   sqlSelectColCount   = sqlSelectColCount . from16P
   sqlSelectProcessRow = fmap to16 . sqlSelectProcessRow
+  sqlSelectProcessRowPrefix = fmap to16 sqlSelectProcessRowPrefix
 
 from16P :: Proxy (a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p) -> Proxy ((a,b),(c,d),(e,f),(g,h),(i,j),(k,l),(m,n),(o,p))
 from16P = const Proxy

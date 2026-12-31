@@ -70,6 +70,8 @@ instance (SqlSelect a ra, SqlSelect b rb) => SqlSelect (a :& b) (ra :& rb) where
         toTuple :: Proxy (a :& b) -> Proxy (a, b)
         toTuple = const Proxy
     sqlSelectProcessRow = fmap (uncurry (:&)) . sqlSelectProcessRow
+    sqlSelectProcessRowPrefix =
+        (:&) <$> sqlSelectProcessRowPrefix <*> sqlSelectProcessRowPrefix
 
 -- | Identical to the tuple instance and provided for convenience.
 --
