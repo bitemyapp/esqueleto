@@ -1,3 +1,11 @@
+Unreleased
+==========
+- @parsonsmatt
+    - [#446](https://github.com/bitemyapp/esqueleto/pull/446)
+        - Avoid copying columns for missing entities in outer joins and reduce
+          allocation when decoding present entities in tuple and `(:&)`
+          projections.
+
 3.6.0.4
 ========
 - @parsonsmatt
