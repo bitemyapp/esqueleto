@@ -3740,10 +3740,13 @@ instance PersistEntity a => SqlSelect (SqlExpr (Entity a)) (Entity a) where
     sqlSelectProcessRowPrefix = StateT $ \row ->
         case splitColumns width row of
             (cols, rest) -> do
-                entity <- sqlSelectProcessRow cols
+                entity <- decode cols
                 pure (entity, rest)
       where
-        width = sqlSelectColCount (Proxy @(SqlExpr (Entity a)))
+        ed = entityDef (Proxy @a)
+        width = entityColumnCount ed
+        decode = parseEntityValues ed
+        splitColumns :: Int -> [PersistValue] -> ([PersistValue], [PersistValue])
         splitColumns 0 xs = ([], xs)
         splitColumns _ [] = ([], [])
         splitColumns n (x : xs) =
@@ -3769,9 +3772,14 @@ instance PersistEntity a => SqlSelect (SqlExpr (Maybe (Entity a))) (Maybe (Entit
     sqlSelectProcessRowPrefix = StateT $ \row ->
         case skipNulls width row of
             Just rest -> pure (Nothing, rest)
-            Nothing -> runStateT (Just <$> sqlSelectProcessRowPrefix) row
+            Nothing -> do
+                (entity, rest) <- present row
+                pure (Just entity, rest)
       where
         width = sqlSelectColCount (Proxy @(SqlExpr (Entity a)))
+        -- Share the prepared decoder across present rows of the join.
+        present = runStateT sqlSelectProcessRowPrefix
+        skipNulls :: Int -> [PersistValue] -> Maybe [PersistValue]
         skipNulls 0 xs = Just xs
         skipNulls _ [] = Just []
         skipNulls n (PersistNull : xs) = skipNulls (n - 1) xs

@@ -23,15 +23,32 @@ instance SqlSelect TwoColumns TwoColumns where
 
 type PersonPrefix = Either Text (Maybe (Entity Person), [PersistValue])
 
--- Keep the input and the decoder opaque so both calls do the same work.
+-- Force the complete result, including the suffix, for both decoders.
 {-# NOINLINE prefixAllocation #-}
-prefixAllocation :: ([PersistValue] -> PersonPrefix) -> [PersistValue] -> IO Int64
-prefixAllocation decode row = do
+prefixAllocation :: PersonPrefix -> [PersistValue] -> ([PersistValue] -> PersonPrefix) -> IO Int64
+prefixAllocation expected row decode = do
     countBefore <- getAllocationCounter
-    result <- evaluate (decode row)
+    let result = decode row
+    _ <- evaluate (result == expected)
     countAfter <- getAllocationCounter
-    result `shouldBe` Right (Nothing, [PersistInt64 7])
+    result `shouldBe` expected
     pure (countBefore - countAfter)
+
+checkPrefixAllocation :: [PersistValue] -> Maybe (Entity Person) -> Expectation
+checkPrefixAllocation columns expected = do
+    let width = sqlSelectColCount (Proxy @(SqlExpr (Maybe (Entity Person))))
+        sentinel = [PersistInt64 7]
+        measure = prefixAllocation (Right (expected, sentinel)) (columns ++ sentinel)
+        copy xs = case splitAt width xs of
+            (cols, rest) -> do
+                person <- sqlSelectProcessRow cols
+                pure (person, rest)
+        decode = runStateT sqlSelectProcessRowPrefix
+    _ <- measure copy
+    _ <- measure decode
+    copied <- measure copy
+    actual <- measure decode
+    actual `shouldSatisfy` (< copied)
 
 testProcessRow :: Spec
 testProcessRow = describe "sqlSelectProcessRow" $ do
@@ -52,30 +69,22 @@ testProcessRow = describe "sqlSelectProcessRow" $ do
         sqlSelectProcessRow [PersistInt64 1] `shouldBe`
             Right (Value (PersistInt64 1) :& empty :& empty)
 
+    let person = Entity (toSqlKey 42) (Person "Ada" Nothing Nothing 7)
+        present = [PersistInt64 42, toPersistValue ("Ada" :: String),
+                   PersistNull, PersistNull, PersistInt64 7]
+        missing = replicate 5 PersistNull
+
     it "bounds missing and present entities between adjacent null columns" $ do
-        let person = Person "Ada" Nothing Nothing 7
-            key = toSqlKey 42 :: Key Person
-            present = [toPersistValue key, toPersistValue ("Ada" :: String),
-                       PersistNull, PersistNull, PersistInt64 7]
-            missing = replicate 5 PersistNull
-            nullValue = Value PersistNull
+        let nullValue = Value PersistNull
         sqlSelectProcessRow (missing ++ [PersistNull] ++ present ++ [PersistNull])
             `shouldBe` Right (Nothing :: Maybe (Entity Person), nullValue,
-                              Just (Entity key person), nullValue)
+                              Just person, nullValue)
 
-    it "allocates less for a missing entity than copying its columns" $ do
-        let width = sqlSelectColCount (Proxy @(SqlExpr (Maybe (Entity Person))))
-            row = replicate width PersistNull ++ [PersistInt64 7]
-            copy xs = case splitAt width xs of
-                (cols, rest) -> do
-                    person <- sqlSelectProcessRow cols
-                    pure (person, rest)
-            decode = runStateT sqlSelectProcessRowPrefix
-        _ <- prefixAllocation copy row
-        _ <- prefixAllocation decode row
-        copied <- prefixAllocation copy row
-        actual <- prefixAllocation decode row
-        actual `shouldSatisfy` (< copied)
+    it "allocates less for a missing entity than copying its columns" $
+        checkPrefixAllocation missing Nothing
+
+    it "allocates less for a present entity than copying its columns" $
+        checkPrefixAllocation present (Just person)
 
     it "rejects a partially null entity without borrowing the next column" $ do
         let row = [PersistInt64 1, PersistNull, PersistNull, PersistNull,
